@@ -40,6 +40,16 @@ Exit code 0 means all checks passed; output is JSON. Set `WMSHARE_CLIENT_ID` and
 
 wmshare is a good fit for per-symbol research, precomputed indicators, announcements and server-side screening; it is **not** a fit for whole-market history sync, full-market real-time polling or high-frequency strategies.
 
+## Tracking
+
+- LangAlpha issue: https://github.com/ginlix-ai/LangAlpha/issues/1213 (plugin zip release: https://github.com/open-winmale/wmshare-integrations/releases/tag/v1.0.0)
+- UZI-Skill issue #134 / PR #135: https://github.com/wbh604/UZI-Skill/pull/135
+- FinceptTerminal issue #448: https://github.com/Fincept-Corporation/FinceptTerminal/issues/448
+- TradingAgents-CN issue #833: https://github.com/hsliuping/TradingAgents-CN/issues/833
+- Vibe-Trading issue #2735: https://github.com/HKUDS/Vibe-Trading/issues/2735
+- daily_stock_analysis issue #2963: https://github.com/ZhuLinsen/daily_stock_analysis/issues/2963
+- QuantDinger discussion #522: https://github.com/orgs/OpenByteInc/discussions/522
+
 ## License
 
 BSD-3-Clause (see `LICENSE`). Individual adapter files are intended to be contributed under each upstream project's license/contribution terms.
