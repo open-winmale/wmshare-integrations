@@ -1,0 +1,48 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "wmshare",
+  "version": "1.0.0",
+  "description": "wmshare (赢麻了) market data for A-share, Hong Kong and US equities/ETFs: quotes, K-lines, statements, announcements, precomputed valuation/quality indicators, screening, dividends and filings via the official wmshare remote MCP server.",
+  "author": {
+    "name": "wmshare (WinMale)",
+    "url": "https://open.winmale.com"
+  },
+  "homepage": "https://open.winmale.com",
+  "repository": "https://github.com/open-winmale/wmshare",
+  "license": "BSD-3-Clause",
+  "keywords": [
+    "market-data",
+    "a-share",
+    "hong-kong",
+    "us-stocks",
+    "fundamentals",
+    "financial-statements",
+    "announcements",
+    "valuations",
+    "wmshare"
+  ],
+  "extensions": {
+    "ai.langalpha": {
+      "icon": "open.winmale.com",
+      "servers": {
+        "wmshare": {
+          "description": "wmshare (赢麻了) — governed A-share / Hong Kong / US equity and ETF data: quotes, K-lines, financial statements, announcements, precomputed indicators, screening, dividends and filings.",
+          "instruction": "Use wmshare for China A-share, Hong Kong and US listed equities/ETFs: company research, financial statements, valuation percentiles, dividend yields, announcements, ownership and screening. Search contracts first (wmshare_search / wmshare_contract), prefer batch tools for multiple symbols (wmshare_batch), and use wmshare_metrics for one symbol with several precomputed indicator codes. Call wmshare_status if credentials or coverage are unclear. Coverage is A/HK/US only: no crypto, FX, European/Korea/Taiwan/India equities, L2 order books or high-frequency data. Data is for research reference, not investment advice; check as_of dates and units returned by the tools. Pricing is metered by wmshare EC per rows/tickets; avoid pulling whole-market history repeatedly and estimate costly queries first.",
+          "tool_exposure_mode": "compact"
+        }
+      },
+      "secrets": [
+        {
+          "name": "WMSHARE_MCP_TOKEN",
+          "label": "wmshare MCP Token (paste as: Bearer <token>; anonymous access works without it but is rate-limited)",
+          "bind": [
+            {
+              "server": "wmshare",
+              "header": "Authorization"
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

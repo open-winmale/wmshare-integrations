@@ -1,0 +1,399 @@
+diff --git a/docs/DATA-PROVIDERS.md b/docs/DATA-PROVIDERS.md
+index dc6d371..cb0cdb5 100644
+--- a/docs/DATA-PROVIDERS.md
++++ b/docs/DATA-PROVIDERS.md
+@@ -76,6 +76,28 @@ export TUSHARE_TOKEN=your_token_here
+ 
+ **限制**: 免费 120 积分够跑 50 次左右；常用接口需 2000+ 分（贡献数据 / 充值）
+ 
++### 🟢 `wmshare` · 可选治理数据源（A/HK/US，按需 opt-in）
++
++**状态**: 可选依赖，需自行 `pip install wmshare`（未安装时自动不可用、不影响其他源）
++**启用**:
++```bash
++pip install wmshare
++# 可选：注册账号提升额度（匿名公共池也可试用，限流共享）
++export WMSHARE_CLIENT_ID=<AppId> WMSHARE_CLIENT_SECRET=<API Key>
++# 单维度优先：K 线先试 wmshare，失败再回退 akshare/baostock
++export UZI_PROVIDERS_KLINE=wmshare,akshare
++```
++
++**特色**:
++- A 股 / 港股 / 美股统一口径（率=小数、额=元、量=股），返回前做单位与不变量校验
++- 预计算指标（估值分位、ROE、TTM 股息率等）与公告/财报数据面（后续维度逐步接入）
++- 官方远程 MCP 可用（`https://api.winmale.com/v1/mcp`）
++
++**限制**:
++- 按行计 EC（K 线约 60~75 EC/行，单票 120 根 ≈ 7,200–9,000 EC）：先在少数标的试用，不建议全市场批量拉历史
++- 无加密/外汇/欧洲/日韩台/印度市场，无 L2/高频；港美分钟仅 seal 档
++- 默认 provider 顺序不变，需显式 `UZI_PROVIDERS_<DIM>` 启用
++
+ ## 未实现但国内能用的 Providers
+ 
+ 按 ROI 排，想加随时欢迎 PR：
+diff --git a/skills/deep-analysis/scripts/lib/providers/__init__.py b/skills/deep-analysis/scripts/lib/providers/__init__.py
+index 3880f00..9dae087 100644
+--- a/skills/deep-analysis/scripts/lib/providers/__init__.py
++++ b/skills/deep-analysis/scripts/lib/providers/__init__.py
+@@ -193,6 +193,10 @@ def _auto_register():
+         from . import direct_http_provider  # noqa
+     except Exception:
+         pass
++    try:
++        from . import wmshare_provider  # noqa
++    except Exception:
++        pass
+ 
+ 
+ _auto_register()
+diff --git a/skills/deep-analysis/scripts/lib/providers/wmshare_provider.py b/skills/deep-analysis/scripts/lib/providers/wmshare_provider.py
+new file mode 100644
+index 0000000..148e6f1
+--- /dev/null
++++ b/skills/deep-analysis/scripts/lib/providers/wmshare_provider.py
+@@ -0,0 +1,193 @@
++"""wmshare provider · A/HK/US K 线（可选源，opt-in）.
++
++wmshare（赢麻了）是 A股 / 港股 / 美股统一口径数据 SDK：返回前做单位与不变量
++校验，量单位为股、额单位为元、涨跌幅为小数。
++
++设计原则：
++- **可选依赖**：未安装 wmshare 或取数失败时抛 ProviderError，让链回退到其他源；
++  不在模块导入期 import wmshare（保持零 key 默认体验）。
++- **opt-in**：默认顺序不变，通过 UZI_PROVIDERS_KLINE=wmshare,akshare 等方式启用。
++- **成本纪律**：K 线历史按行计 EC（约 60~75 EC/行），用 begin/end + 估算 n 的
++  单次请求，避免锚点分页扫描窗；不要在此做全市场循环。
++
++环境变量（可选）：WMSHARE_CLIENT_ID / WMSHARE_CLIENT_SECRET
++未配置时走匿名公共池（可试用，额度共享且限流）。
++"""
++from __future__ import annotations
++
++import re
++from datetime import date, datetime
++
++from . import Provider, register, ProviderError
++
++# UZI K 线链内部中文列名（与 akshare / tushare provider 对齐）
++_COLUMNS = ("日期", "开盘", "收盘", "最高", "最低", "成交量", "成交额", "涨跌幅")
++
++
++def _parse_start(start: str | None) -> date | None:
++    if not start:
++        return None
++    raw = str(start).strip().replace("-", "")
++    if len(raw) < 8 or not raw[:8].isdigit():
++        return None
++    try:
++        return datetime.strptime(raw[:8], "%Y%m%d").date()
++    except ValueError:
++        return None
++
++
++def _estimate_bars(start: str | None, period: str) -> int:
++    """估算从 start 到今天的根数，夹在 [120, 1000]（wmshare 单次上限 1000）."""
++    start_dt = _parse_start(start)
++    if start_dt is None:
++        return 120
++    days = max(0, (date.today() - start_dt).days)
++    if period == "W":
++        est = int(days / 7) + 5
++    elif period == "M":
++        est = int(days / 30) + 3
++    else:
++        est = int(days * 242 / 365) + 10
++    return max(120, min(1000, est))
++
++
++def _period_tag(period: str | None) -> tuple[str | None, str]:
++    """Return (wmshare freq, normalized period letter)."""
++    p = (period or "daily").strip().lower()
++    if p in {"weekly", "week", "w"}:
++        return "W", "W"
++    if p in {"monthly", "month", "m"}:
++        return "M", "M"
++    return None, "D"
++
++
++def _adj_tag(adjust: str | None) -> str | None:
++    """UZI adjust -> wmshare adj（None=不复权，qfq/hfq 直接透传）."""
++    a = (adjust or "").strip().lower()
++    if a in {"qfq", "hfq"}:
++        return a
++    return None  # None / "" / "none" / "nr" / 不复权
++
++
++def _clean_a_code(code: str) -> str:
++    """600519.SH / sh600519 / 600519 -> 600519（wmshare 接受裸码）。"""
++    m = re.search(r"(\d{6})", str(code or ""))
++    return m.group(1) if m else str(code or "").strip()
++
++
++def _clean_hk_code(code: str) -> str:
++    m = re.search(r"(\d{1,5})", str(code or ""))
++    return m.group(1).zfill(5) if m else str(code or "").strip()
++
++
++def _clean_us_code(code: str) -> str:
++    return str(code or "").strip().upper().replace(".US", "")
++
++
++class _WmshareProvider:
++    name = "wmshare"
++    requires_key = False
++    markets = ("A", "H", "U")
++
++    def __init__(self) -> None:
++        self._client = None
++        self._import_failed = False
++
++    def _get_client(self):
++        if self._client is not None:
++            return self._client
++        try:
++            import wmshare  # type: ignore
++        except Exception as exc:  # ImportError or runtime import error
++            self._import_failed = True
++            raise ProviderError(
++                "wmshare 未安装（可选依赖：pip install wmshare；未安装时请使用其他 provider）"
++            ) from exc
++        try:
++            self._client = wmshare.Client.from_env()
++        except Exception as exc:
++            raise ProviderError(f"wmshare 初始化失败: {exc}") from exc
++        return self._client
++
++    def is_available(self) -> bool:
++        if self._import_failed:
++            return False
++        try:
++            import wmshare  # type: ignore  # noqa: F401
++            return True
++        except Exception:
++            return False
++
++    def _fetch_kline(
++        self,
++        code: str,
++        period: str,
++        start: str,
++        adjust: str,
++        *,
++        market: str,
++    ) -> list[dict]:
++        cli = self._get_client()
++        freq, tag = _period_tag(period)
++        n = _estimate_bars(start, tag)
++        start_dt = _parse_start(start)
++        kwargs: dict = {"symbol": code, "adj": _adj_tag(adjust)}
++        if freq is not None:
++            kwargs["freq"] = freq
++        # wmshare 区间查询要求 begin/end 同时提供；显式 n 时只取区间内最近 n 根。
++        if start_dt is not None:
++            kwargs["begin"] = start_dt.isoformat()
++            kwargs["end"] = date.today().isoformat()
++            kwargs["n"] = n
++        else:
++            kwargs["n"] = 120
++        try:
++            df = cli.kline.bars(**kwargs)
++        except Exception as exc:
++            raise ProviderError(f"wmshare.kline.bars({market}): {exc}") from exc
++        if df is None or getattr(df, "empty", True):
++            raise ProviderError(f"wmshare.kline.bars({market}): empty response for {code}")
++
++        # wmshare 量=股、额=元/本币、percent=小数。
++        # A 股与 akshare/tushare provider 对齐：成交量用「手」(1 手=100 股)。
++        rows: list[dict] = []
++        for rec in df.to_dict("records"):
++            vol = rec.get("volume")
++            if market == "A" and vol is not None:
++                try:
++                    vol = float(vol) / 100.0
++                except (TypeError, ValueError):
++                    vol = None
++            pct = rec.get("percent")
++            try:
++                pct = float(pct) * 100.0 if pct is not None else None
++            except (TypeError, ValueError):
++                pct = None
++            rows.append({
++                "日期": str(rec.get("date"))[:10],
++                "开盘": rec.get("open"),
++                "收盘": rec.get("close"),
++                "最高": rec.get("high"),
++                "最低": rec.get("low"),
++                "成交量": vol,
++                "成交额": rec.get("amount"),
++                "涨跌幅": pct,
++            })
++        if not rows:
++            raise ProviderError(f"wmshare.kline.bars({market}): no valid rows for {code}")
++        return rows
++
++    def fetch_kline_a(self, code: str, period: str = "daily", start: str = "20200101", adjust: str = "qfq") -> list[dict]:
++        """A 股日/周/月 K（中文列；成交量单位=手，成交额=元）."""
++        return self._fetch_kline(_clean_a_code(code), period, start, adjust, market="A")
++
++    def fetch_kline_hk(self, code: str, period: str = "daily", start: str = "20200101", adjust: str = "qfq") -> list[dict]:
++        """港股 K 线（中文列；成交量单位=股，成交额=港元）."""
++        return self._fetch_kline(_clean_hk_code(code), period, start, adjust, market="H")
++
++    def fetch_kline_us(self, code: str, period: str = "daily", start: str = "20200101", adjust: str = "qfq") -> list[dict]:
++        """美股 K 线（中文列；成交量单位=股，成交额=美元）."""
++        return self._fetch_kline(_clean_us_code(code), period, start, adjust, market="U")
++
++
++register(_WmshareProvider())
+diff --git a/skills/deep-analysis/scripts/tests/test_wmshare_provider.py b/skills/deep-analysis/scripts/tests/test_wmshare_provider.py
+new file mode 100644
+index 0000000..37eed6a
+--- /dev/null
++++ b/skills/deep-analysis/scripts/tests/test_wmshare_provider.py
+@@ -0,0 +1,146 @@
++"""Offline tests for the optional wmshare provider (no network, no wmshare install required)."""
++from __future__ import annotations
++
++import sys
++from pathlib import Path
++
++import pytest
++
++ROOT = Path(__file__).resolve().parent.parent
++sys.path.insert(0, str(ROOT))
++
++
++class _FakeDF:
++    def __init__(self, rows):
++        self._rows = rows
++        self.empty = not rows
++        self.columns = []
++
++    def to_dict(self, orient="records"):
++        assert orient == "records"
++        return list(self._rows)
++
++
++class _FakeKline:
++    def __init__(self, rows=None, exc=None):
++        self.rows = rows or []
++        self.exc = exc
++        self.calls = []
++
++    def bars(self, **kwargs):
++        self.calls.append(kwargs)
++        if self.exc:
++            raise self.exc
++        return _FakeDF(self.rows)
++
++
++class _FakeClient:
++    def __init__(self, kline):
++        self.kline = kline
++
++
++def _provider(kline):
++    from lib.providers.wmshare_provider import _WmshareProvider
++
++    p = _WmshareProvider()
++    p._client = _FakeClient(kline)
++    return p
++
++
++def test_registered_in_provider_registry():
++    from lib.providers import get
++
++    assert get("wmshare") is not None
++    assert get("wmshare").name == "wmshare"
++
++
++def test_is_available_false_when_wmshare_missing(monkeypatch):
++    from lib.providers.wmshare_provider import _WmshareProvider
++
++    monkeypatch.setitem(sys.modules, "wmshare", None)
++    p = _WmshareProvider()
++    assert p.is_available() is False
++    with pytest.raises(Exception):
++        p._get_client()
++
++
++def test_fetch_kline_a_maps_columns_units_and_args(monkeypatch):
++    from lib.providers.wmshare_provider import _WmshareProvider
++
++    kline = _FakeKline(rows=[
++        {"date": "2026-12-24", "open": 10.0, "high": 10.5, "low": 9.8, "close": 10.2,
++         "volume": 123400.0, "amount": 1258680.0, "percent": 0.02},
++        {"date": "2026-12-25", "open": 10.2, "high": 10.4, "low": 10.0, "close": 10.1,
++         "volume": 200000.0, "amount": 2020000.0, "percent": -0.0098},
++    ])
++    p = _provider(kline)
++    # Avoid depending on the real clock for n/begin/end values.
++    import lib.providers.wmshare_provider as mod
++
++    class _FixedDate(mod.date):
++        @classmethod
++        def today(cls):
++            return cls(2026, 12, 29)
++
++    monkeypatch.setattr(mod, "date", _FixedDate)
++
++    rows = p.fetch_kline_a("600519.SH", period="daily", start="20261201", adjust="qfq")
++    assert len(rows) == 2
++    assert rows[0]["日期"] == "2026-12-24"
++    assert rows[0]["开盘"] == 10.0 and rows[0]["收盘"] == 10.2
++    assert rows[0]["最高"] == 10.5 and rows[0]["最低"] == 9.8
++    # volume: wmshare shares -> UZI A-share lots (手)
++    assert rows[0]["成交量"] == pytest.approx(1234.0)
++    # amount stays in yuan
++    assert rows[0]["成交额"] == pytest.approx(1258680.0)
++    # percent: decimal -> percent points
++    assert rows[0]["涨跌幅"] == pytest.approx(2.0)
++    assert rows[1]["涨跌幅"] == pytest.approx(-0.98)
++
++    call = kline.calls[0]
++    assert call["symbol"] == "600519"
++    assert call["adj"] == "qfq"
++    assert call["begin"] == "2026-12-01"
++    assert call["end"] == "2026-12-29"
++    assert 120 <= call["n"] <= 1000
++    assert "freq" not in call
++
++
++def test_fetch_kline_unadjusted_and_weekly():
++    kline = _FakeKline(rows=[{
++        "date": "2026-12-25", "open": 1, "high": 2, "low": 0.5, "close": 1.5,
++        "volume": 100.0, "amount": 150.0, "percent": 0.01,
++    }])
++    p = _provider(kline)
++    p.fetch_kline_a("600519", period="weekly", start="", adjust="")
++    call = kline.calls[-1]
++    assert call["adj"] is None
++    assert call.get("freq") == "W"
++    assert call["n"] == 120  # no start -> default recent window
++
++
++def test_fetch_kline_hk_us_symbols_and_no_lot_conversion():
++    kline = _FakeKline(rows=[{
++        "date": "2026-12-25", "open": 1, "high": 2, "low": 0.5, "close": 1.5,
++        "volume": 100.0, "amount": 150.0, "percent": 0.01,
++    }])
++    p = _provider(kline)
++    p.fetch_kline_hk("0700.HK", start="")
++    assert kline.calls[-1]["symbol"] == "00700"
++    assert p.fetch_kline_hk("0700.HK", start="")[0]["成交量"] == pytest.approx(100.0)
++    # separate call for US
++    p.fetch_kline_us("aapl.us", start="")
++    assert kline.calls[-1]["symbol"] == "AAPL"
++    assert p.fetch_kline_us("aapl.us", start="")[0]["成交量"] == pytest.approx(100.0)
++
++
++def test_empty_or_error_raises_provider_error():
++    from lib.providers import ProviderError
++
++    p = _provider(_FakeKline(rows=[]))
++    with pytest.raises(ProviderError):
++        p.fetch_kline_a("600519", start="")
++
++    p2 = _provider(_FakeKline(exc=RuntimeError("boom")))
++    with pytest.raises(ProviderError):
++        p2.fetch_kline_a("600519", start="")
