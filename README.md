@@ -43,8 +43,8 @@ wmshare is a good fit for per-symbol research, precomputed indicators, announcem
 ## Tracking
 
 - LangAlpha issue: https://github.com/ginlix-ai/LangAlpha/issues/1213 (plugin zip release: https://github.com/open-winmale/wmshare-integrations/releases/tag/v1.0.0)
-- UZI-Skill issue #134 / PR #135: https://github.com/wbh604/UZI-Skill/pull/135
-- FinceptTerminal issue #448: https://github.com/Fincept-Corporation/FinceptTerminal/issues/448
+- UZI-Skill: adopted via maintainer PR #136 into v3.10.0 (`e4ad340`) — https://github.com/wbh604/UZI-Skill/pull/136 (PR #135 closed as superseded)
+- FinceptTerminal: implemented in v4.5.4 (`d9b170055`) — https://github.com/Fincept-Corporation/FinceptTerminal/issues/448
 - TradingAgents-CN issue #833: https://github.com/hsliuping/TradingAgents-CN/issues/833
 - Vibe-Trading issue #2735: https://github.com/HKUDS/Vibe-Trading/issues/2735
 - daily_stock_analysis issue #2963: https://github.com/ZhuLinsen/daily_stock_analysis/issues/2963
